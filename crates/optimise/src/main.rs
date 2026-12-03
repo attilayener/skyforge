@@ -40,6 +40,12 @@ struct Cli {
     /// Alpha-test threshold that cutout textures must not cross.
     #[arg(long, default_value_t = 128)]
     alpha_threshold: u8,
+    /// Alpha band around the threshold that counts as a soft cutout edge.
+    #[arg(long, default_value_t = 48)]
+    soft_cutout_band: u8,
+    /// Minimum fraction of near-threshold texels for a soft edge to be a cutout.
+    #[arg(long, default_value_t = 0.01)]
+    soft_cutout_fraction: f64,
     /// BC1 quality level, 0 to 18.
     #[arg(long, default_value_t = 10)]
     bc1_level: u32,
@@ -72,6 +78,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         data_psnr: cli.data_psnr,
         alpha_psnr: cli.alpha_psnr,
         alpha_threshold: cli.alpha_threshold,
+        cutout_soft_band: cli.soft_cutout_band,
+        cutout_soft_fraction: cli.soft_cutout_fraction,
         bc7_level: cli.bc7_level,
         bc1_level: cli.bc1_level,
         prefer_bc7: cli.prefer_bc7,

@@ -2,7 +2,9 @@
 
 use sky_dds::Dds;
 use sky_optimise::ddswrite::{DdsImage, OutFormat};
-use sky_optimise::{Decision, Options, SkipReason, Target, optimise_texture};
+use sky_optimise::{
+    Decision, Options, SkipReason, Target, is_colour_map, is_cutout, optimise_texture,
+};
 
 fn dds(fmt: OutFormat, w: u32, h: u32, surfaces: &[Vec<u8>]) -> Vec<u8> {
     DdsImage {
@@ -62,7 +64,24 @@ fn cutout_px(w: u32, h: u32, edge: u8) -> Vec<u8> {
 fn non_colour_suffixes_never_bc1() {
     let src = dds(OutFormat::Bgrx8, 32, 32, &[smooth(32, 32)]);
     for suf in [
-        "_msn", "_p", "_s", "_g", "_e", "_sk", "_m", "_em", "_b", "_n",
+        "_msn",
+        "_p",
+        "_s",
+        "_g",
+        "_e",
+        "_sk",
+        "_m",
+        "_em",
+        "_b",
+        "_n",
+        "_ao",
+        "_rma",
+        "_orm",
+        "_roughness",
+        "_metalness",
+        "_env",
+        "_lm",
+        "_cube",
     ] {
         let o = optimise_texture(&src, &format!("textures/x{suf}.dds"), &Options::default());
         match &o.decision {
@@ -76,6 +95,94 @@ fn non_colour_suffixes_never_bc1() {
             d => panic!("{suf}: {d:?}"),
         }
     }
+}
+
+#[test]
+fn uncommon_data_suffixes_are_not_routed_to_bc1() {
+    // Vanilla naming and the PBR / mod conventions that PR #10's list missed.
+    for suffix in [
+        "_ao",
+        "_rma",
+        "_orm",
+        "_mra",
+        "_mao",
+        "_arm",
+        "_roughness",
+        "_metalness",
+        "_env",
+        "_lm",
+        "_detail",
+        "_cube",
+        "_spec",
+        "_alpha",
+        "_height",
+        "_sss",
+    ] {
+        let path = format!("textures/rock{suffix}.dds");
+        assert!(!is_colour_map(&path), "{path}");
+    }
+    // Diffuse, numeric and unsuffixed names stay colour maps.
+    for suffix in ["_d", "_diffuse", "_albedo", "_01", ""] {
+        let path = format!("textures/rock{suffix}.dds");
+        assert!(is_colour_map(&path), "{path}");
+    }
+}
+
+#[test]
+fn soft_alpha_to_coverage_foliage_is_detected_as_cutout() {
+    let opts = Options::default();
+    // A soft edge: binary interior/exterior plus a fringe around the threshold.
+    // Only ~75% of texels are extreme, so the old 90% rule missed it.
+    let mut foliage = Vec::new();
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let a = if x < 12 {
+                255
+            } else if x < 20 {
+                (64 + (x - 12) * 16) as u8
+            } else {
+                0
+            };
+            foliage.extend_from_slice(&[(60 + y) as u8, 80, 100, a]);
+        }
+    }
+    assert!(is_cutout(
+        &foliage,
+        opts.alpha_threshold,
+        opts.cutout_soft_band,
+        opts.cutout_soft_fraction
+    ));
+
+    // A broad translucent gradient is not a cutout even though it spans the
+    // threshold — it has almost no binary texels.
+    let mut gradient = Vec::new();
+    for i in 0..=255u8 {
+        gradient.extend_from_slice(&[60, 80, 100, i]);
+    }
+    assert!(!is_cutout(
+        &gradient,
+        opts.alpha_threshold,
+        opts.cutout_soft_band,
+        opts.cutout_soft_fraction
+    ));
+
+    // Hard binary cutout is still detected.
+    let binary = cutout_px(32, 32, 255);
+    assert!(is_cutout(
+        &binary,
+        opts.alpha_threshold,
+        opts.cutout_soft_band,
+        opts.cutout_soft_fraction
+    ));
+
+    // Fully opaque and fully transparent textures are not cutouts.
+    let opaque = smooth(32, 32);
+    assert!(!is_cutout(
+        &opaque,
+        opts.alpha_threshold,
+        opts.cutout_soft_band,
+        opts.cutout_soft_fraction
+    ));
 }
 
 #[test]

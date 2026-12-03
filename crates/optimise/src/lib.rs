@@ -6,7 +6,10 @@ mod texture;
 
 pub use run::{Error, FileResult, Report, Run, Summary, optimise_vfs};
 
-pub use texture::{Decision, Options, Outcome, SkipReason, Target, optimise_texture, psnr};
+pub use texture::{
+    Decision, Options, Outcome, SkipReason, Target, is_colour_map, is_cutout, optimise_texture,
+    psnr,
+};
 
 #[cfg(test)]
 mod writer_tests {

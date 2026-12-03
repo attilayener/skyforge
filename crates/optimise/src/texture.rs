@@ -19,6 +19,11 @@ pub struct Options {
     pub alpha_psnr: f64,
     /// Alpha-test threshold; cutout textures must not have any texel cross it.
     pub alpha_threshold: u8,
+    /// Alpha values within this distance of `alpha_threshold` count as a soft cutout edge.
+    /// Alpha-to-coverage foliage has few binary texels but many near the test threshold.
+    pub cutout_soft_band: u8,
+    /// Minimum fraction of texels near the threshold before a soft edge is treated as a cutout.
+    pub cutout_soft_fraction: f64,
     /// BC7 effort, 0 (fastest) to 6 (slowest).
     pub bc7_level: u32,
     /// BC1 quality level, 0 to 18.
@@ -35,6 +40,8 @@ impl Default for Options {
             data_psnr: 45.0,
             alpha_psnr: 45.0,
             alpha_threshold: 128,
+            cutout_soft_band: 48,
+            cutout_soft_fraction: 0.01,
             bc7_level: 1,
             bc1_level: 10,
             prefer_bc7: false,
@@ -133,20 +140,78 @@ pub fn psnr(a: &[u8], b: &[u8]) -> f64 {
     10.0 * (255.0f64 * 255.0 / mse).log10()
 }
 
-/// Suffixes (UESP naming) of maps that hold data rather than colour: normals, model-space
-/// normals, specular, glow, environment, parallax/height, subsurface, metalness, masks.
+/// Suffixes (UESP naming plus common mod conventions) of maps that hold data rather than
+/// colour: normals, model-space normals, specular/roughness, glow, environment, parallax,
+/// height, subsurface, metalness, ambient occlusion, packed ORM/RMA maps and masks.
 const DATA_SUFFIXES: &[&str] = &[
-    "n", "msn", "s", "g", "e", "p", "sk", "m", "em", "b", "h", "l", "envmask", "mask",
+    // Vanilla / UESP
+    "n",
+    "msn",
+    "norm",
+    "s",
+    "spec",
+    "specular",
+    "g",
+    "e",
+    "p",
+    "sk",
+    "m",
+    "em",
+    "b",
+    "h",
+    "l",
+    "envmask",
+    "env",
+    "mask",
+    // Popular mod and PBR conventions
+    "ao",
+    "r",
+    "rough",
+    "roughness",
+    "metal",
+    "metalness",
+    "mtl",
+    "mix",
+    "detail",
+    "cube",
+    "height",
+    "opacity",
+    "alpha",
+    "light",
+    "lm",
+    "shadow",
+    "sss",
+    "subsurface",
+    "fuzz",
+    "aniso",
+    "orm",
+    "rma",
+    "mra",
+    "mao",
+    "arm",
+    "rrma",
 ];
 
-/// True for diffuse colour maps (`_d` or no recognised suffix); only these may use BC1.
-fn is_colour_map(path: &str) -> bool {
+/// Explicit colour suffixes. Everything else with a non-numeric suffix is treated as
+/// data so an uncommon map name can never be silently routed to BC1.
+const COLOUR_SUFFIXES: &[&str] = &["d", "diffuse", "diff", "albedo", "col", "color"];
+
+/// True for diffuse colour maps (no suffix, a numeric suffix, or an explicit colour
+/// suffix); only these may use BC1.
+pub fn is_colour_map(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     let stem = lower.strip_suffix(".dds").unwrap_or(&lower);
-    let name = stem.rsplit('/').next().unwrap_or(stem);
+    let name = stem.rsplit('\\').next().unwrap_or(stem);
+    let name = name.rsplit('/').next().unwrap_or(name);
     match name.rsplit_once('_') {
-        Some((_, suffix)) => !DATA_SUFFIXES.contains(&suffix),
         None => true,
+        Some((_, suffix)) => {
+            if DATA_SUFFIXES.contains(&suffix) {
+                return false;
+            }
+            (!suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+                || COLOUR_SUFFIXES.contains(&suffix)
+        }
     }
 }
 
@@ -169,13 +234,58 @@ fn psnr_channels(a: &[u8], b: &[u8], channels: &[usize]) -> f64 {
     10.0 * (255.0f64 * 255.0 / (sum as f64 / n as f64)).log10()
 }
 
-/// Alpha that is almost all fully transparent or fully opaque is used for alpha testing.
-fn is_cutout(rgba: &[u8]) -> bool {
+/// Detect textures whose alpha is used as an alpha test (cutout / alpha-to-coverage).
+///
+/// Two shapes are recognised:
+///
+/// * the original binary rule — at least 90% of texels are near 0 or 255;
+/// * soft-edged foliage — most texels are still binary, but a fringe of at
+///   least `soft_fraction` sits in a band around the test threshold. Those
+///   texels are exactly the ones a block compressor can push across the
+///   threshold, changing the silhouette, so they must go through the crossing
+///   gate too. A broad alpha gradient with no binary areas is not a cutout.
+pub fn is_cutout(rgba: &[u8], threshold: u8, soft_band: u8, soft_fraction: f64) -> bool {
     let px = rgba.as_chunks::<4>().0;
-    let extreme = px.iter().filter(|p| p[3] <= 16 || p[3] >= 239).count();
-    let low = px.iter().any(|p| p[3] <= 16);
-    let high = px.iter().any(|p| p[3] >= 239);
-    low && high && extreme * 10 >= px.len() * 9
+    if px.is_empty() {
+        return false;
+    }
+    let low_edge = threshold.saturating_sub(112);
+    let high_edge = threshold.saturating_add(111);
+    let mut low = false;
+    let mut high = false;
+    let mut extreme = 0u64;
+    let mut near = 0u64;
+    let band = i32::from(soft_band);
+    let centre = i32::from(threshold);
+    for p in px {
+        let a = p[3];
+        low |= a <= low_edge;
+        high |= a >= high_edge;
+        if a <= low_edge || a >= high_edge {
+            extreme += 1;
+        }
+        if (i32::from(a) - centre).abs() <= band {
+            near += 1;
+        }
+    }
+    if !low || !high {
+        return false;
+    }
+    let len = px.len() as u64;
+    if extreme * 10 >= len * 9 {
+        return true;
+    }
+    // Soft edges still need a mostly-binary silhouette; otherwise this is a
+    // translucent gradient (smoke, glass), not an alpha-tested cutout.
+    if extreme * 10 < len * 7 {
+        return false;
+    }
+    let fraction = if soft_fraction.is_finite() {
+        soft_fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    near as f64 >= (len as f64 * fraction).ceil()
 }
 
 fn crossings(src: &[u8], dec: &[u8], threshold: u8) -> u64 {
@@ -317,7 +427,15 @@ pub fn optimise_texture(data: &[u8], path: &str, opts: &Options) -> Outcome {
     // when every texel of every mip is alpha 255 (any_alpha is false). Everything else,
     // including every non-colour suffix, goes to BC7 with its own gate.
     let colour = is_colour_map(path);
-    let cutout = any_alpha && rgba.iter().flatten().any(|px| is_cutout(px));
+    let cutout = any_alpha
+        && rgba.iter().flatten().any(|px| {
+            is_cutout(
+                px,
+                opts.alpha_threshold,
+                opts.cutout_soft_band,
+                opts.cutout_soft_fraction,
+            )
+        });
     let mut plan = Vec::new();
     if colour && !any_alpha && !opts.prefer_bc7 {
         plan.push(Target::Bc1);
